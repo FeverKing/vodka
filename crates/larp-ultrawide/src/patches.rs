@@ -538,6 +538,12 @@ impl Asm {
     fn cmp0(&mut self, rva: usize) -> &mut Self { self.cmp_b(rva, 0) }
     /// cmp byte [rip+rva], imm8
     fn cmp_b(&mut self, rva: usize, imm: u8) -> &mut Self { self.b("803d"); let n = self.at + self.c.len() + 5; self.c.extend(rel(rva, n)); self.c.push(imm); self }
+    // With a confirmed host plane, every map layer already uses scaled UI pixels.
+    // Otherwise retain the original distinction between stock and forced 4K.
+    fn keep_map_ui(&mut self, label: &'static str) -> &mut Self {
+        self.cmp0(self.at + MAP_PLANE_FLAG).j("0f85", label)
+            .cmp_b(SETTINGS_APPLY, 0x41).j("0f84", label)
+    }
     fn rva(&self, l: &str) -> usize { self.at + self.labels.iter().find(|x| x.0 == l).unwrap().1 }
     fn resolve(&mut self) {
         for (p, l) in std::mem::take(&mut self.fix) {
@@ -580,7 +586,7 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
     let pair = |x: u32, y: u32| (x as f32).to_bits() as u64 | ((y as f32).to_bits() as u64) << 32;
     a.l("upd").b("4c8b91a0000000").b("49bb").c.extend(pair(w, h).to_le_bytes());
     a.cmp0(SERIES_S_UI).j("0f84", "upd_chk")
-        .cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "upd_hash")
+        .keep_map_ui("upd_hash")
         .b("49bb").c.extend(pair(3840, 2160).to_le_bytes());
     a.l("upd_chk").b("4d39da").j("0f85", "upd_hash") // mov r10, [rcx+0xa0]; cmp r10, r11; jne
         .b("4c8b91c0000000").b("4d85d2").j("0f84", "upd_hash").b("49bb").c.extend((sw as u64 | (sh as u64) << 32).to_le_bytes());
@@ -647,6 +653,22 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
 // (map zoomed about the top-left, player at K x the centre). Fix: the camera window and the overlay movies get the
 // native size when they were handed the scaled UI size, and the cursor keeps its UI position in 16:9-stage px (+0x140
 // of the cursor, which the ring's UI binding reads) while every game reader of it gets camera (native) px.
+// The byte after the HUD override switch in the stub's writable header. It
+// starts at zero, and changes once before the title creates its back buffers.
+const MAP_PLANE_FLAG: usize = 0x29;
+struct HostedMapPlane {
+    size: (u32, u32),
+    active: &'static std::sync::atomic::AtomicU8,
+}
+static HOSTED_MAP_PLANE: std::sync::OnceLock<HostedMapPlane> = std::sync::OnceLock::new();
+
+/// Keep the Series S map camera, overlays and picking in plane pixels.
+pub fn enable_map_plane(size: (u32, u32)) -> bool {
+    let Some(plane) = HOSTED_MAP_PLANE.get().filter(|p| p.size == size) else { return false };
+    plane.active.store(1, std::sync::atomic::Ordering::Release);
+    true
+}
+
 /// Set on Series S, where the UI (pause map included) is drawn into its own plane: UI-sized, scaled to the screen.
 const SERIES_S_UI: usize = 0xA9438F4;
 /// `frame_settings_mgr_apply` (stock prologue `41 57`: push r15). Forks like CNF detour it to force `uiResolution` to
@@ -706,7 +728,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
         a.b("4839c8").j("0f85", done) // cmp rax, rcx; jne done
             .cmp0(SERIES_S_UI).j("0f85", sx)
             .b("48b8").c.extend(pair(w, h).to_le_bytes());
-        a.j("e9", set).l(sx).cmp_b(SETTINGS_APPLY, 0x41).j("0f84", done)
+        a.j("e9", set).l(sx).keep_map_ui(done)
             .b("48b8").c.extend(pair(3840, 2160).to_le_bytes());
         a.l(set).b(if x == 0 { "c4e3f922c000" } else { "c4e3c922f000" }).l(done).b("59589d").b("e9").to(site.0 + site.1.len() / 2);
     }
@@ -719,7 +741,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
     // Camera px = stage px + offset, times (w/sw, h/sh) on Series X; on Series S keep UI px unless CNF forced 3840x2160.
     a.b("c5fb1006").j("c5f85905", "map_s").j("c5f85805", "map_o").b("9c").cmp0(SERIES_S_UI).j("0f85", "draw_s")
         .j("c5f85905", "map_f").j("e9", "draw_done")
-        .l("draw_s").cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "draw_done").j("c5f85905", "map_fs")
+        .l("draw_s").keep_map_ui("draw_done").j("c5f85905", "map_fs")
         .l("draw_done").b("9d").b("488d542440c5f82902").b("e9").to(CURSOR_DRAW.0 + 13);
     const READ_S: [(&str, &str); 5] = [
         ("rd_s0", "rd_d0"), ("rd_s1", "rd_d1"), ("rd_s2", "rd_d2"), ("rd_s3", "rd_d3"), ("rd_s4", "rd_d4"),
@@ -731,7 +753,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
             let mul = if x == 0 { "c5f85905" } else { "c5c85935" };
             a.b("9c").cmp0(SERIES_S_UI).j("0f85", READ_S[i].0)
                 .j(mul, "map_f").j("e9", READ_S[i].1)
-                .l(READ_S[i].0).cmp_b(SETTINGS_APPLY, 0x41).j("0f84", READ_S[i].1).j(mul, "map_fs")
+                .l(READ_S[i].0).keep_map_ui(READ_S[i].1).j(mul, "map_fs")
                 .l(READ_S[i].1).b("9d");
         }
         a.b("e9").to(site + 8);
@@ -745,7 +767,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
     a.b("4d39da").j("0f85", "mw_done") // cmp r10, r11; jne done
         .b("48ba").c.extend(pair(w, h).to_le_bytes());
     a.cmp0(SERIES_S_UI).j("0f84", "mw_set")
-        .cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "mw_done")
+        .keep_map_ui("mw_done")
         .b("48ba").c.extend(pair(3840, 2160).to_le_bytes());
     a.l("mw_set");
     for (off, next) in [("28990100", "mw_n1"), ("80990100", "mw_done")] {
@@ -757,7 +779,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
     a.l("mw_done").b("4883c4205bc3") // add rsp, 0x20; pop rbx; ret
         .l("mw_orig").b(MAP_WINDOW.1).b("e9").to(MAP_WINDOW.0 + MAP_WINDOW.1.len() / 2);
     p.extend(MAP_CAM_SIZE.iter().map(|&(at, old, new)| (at, hex(old), hex(new))));
-    let (ox, oy) = (((sw as f64 - sh as f64 * 16.0 / 9.0) / 2.0).max(0.0), ((sh as f64 - sw as f64 * 9.0 / 16.0) / 2.0).max(0.0));
+    let (ox, oy, s) = map_stage(sw, sh);
     a.c.resize((a.c.len() + 15) & !15, 0xcc);
     a.l("map_o").l("map_ox").c.extend(f32b(ox));
     a.l("map_oy").c.extend(f32b(oy));
@@ -767,10 +789,15 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
     a.l("map_fs");
     for v in [3840.0 / sw as f64, 2160.0 / sh as f64, 1.0, 1.0] { a.c.extend(f32b(v)); }
     // Below 16:9 (or a UI under 2160 high) the stage is shown smaller than 3840x2160: the cursor ring sat at s x its spot.
-    let s = (sw as f64).min(sh as f64 * 16.0 / 9.0) / 3840.0;
     a.l("map_s");
     for v in [s, s, 1.0, 1.0] { a.c.extend(f32b(v)); }
     a.l("map_is").c.extend(f32b(1.0 / s));
+}
+
+/// Origin and uniform scale of the cursor movie's 16:9 stage inside a map plane.
+fn map_stage(sw: u32, sh: u32) -> (f64, f64, f64) {
+    let scale = (sw as f64 / 3840.0).min(sh as f64 / 2160.0);
+    ((sw as f64 - 3840.0 * scale) * 0.5, (sh as f64 - 2160.0 * scale) * 0.5, scale)
 }
 
 /// Fresh executable memory within rel32 reach above the game image.
@@ -1157,6 +1184,17 @@ pub fn memory_patcher(o: Options) {
                             VirtualProtect((base + at) as *mut c_void, new.len(), old, &mut old);
                         }
                     }
+                    // The base resolution patches can succeed even if the optional HUD hooks
+                    // were skipped. Only advertise a plane for hooks actually installed.
+                    if o.hosted && o.res.is_some_and(|(w, h)| w * 9 > h * 16)
+                        && let Some(at) = hud_at.filter(|at| list.iter().any(|p| p.0 == *at))
+                        && let Some(size) = ui_size(&o)
+                    {
+                        // The HUD allocation is writable and lives for the process. The
+                        // map stubs only read this byte, outside their code and switch.
+                        let active = unsafe { &*((base + at + MAP_PLANE_FLAG) as *const std::sync::atomic::AtomicU8) };
+                        let _ = HOSTED_MAP_PLANE.set(HostedMapPlane { size, active });
+                    }
                     GATE.finish();
                     eprintln!("uw: patched the game in memory at {base:#x} ({} patches)", list.len());
                     return;
@@ -1314,6 +1352,28 @@ mod tests {
         let hooked = |p: Vec<super::Patch>| p.iter().any(|x| x.0 == super::SCALE_MODE_READ && x.1 == super::hex("8b86f0000000"));
         assert!(hooked(super::memory_only(&o(false), None, None)));
         assert!(!hooked(super::memory_only(&o(true), None, None)));
+    }
+
+    #[test]
+    fn ultrawide_plane_preserves_aspect_and_cursor_picking_at_the_edges() {
+        for (w, h) in [(5120, 2160), (3440, 1440), (1920, 1080)] {
+            let (sw, sh) = crate::ui_size((w, h));
+            // Width and height each round to the nearest plane pixel. Their
+            // intervals must admit the same scale on both axes.
+            let px = sw as f64 / w as f64;
+            let py = sh as f64 / h as f64;
+            assert!((px - py).abs() <= 0.5 / w as f64 + 0.5 / h as f64);
+            let (ox, oy, scale) = super::map_stage(sw, sh);
+            for (x, y) in [(0.0, 0.0), (0.05, 0.95), (0.5, 0.5), (0.95, 0.05), (1.0, 1.0)] {
+                let stage = ((x * sw as f64 - ox) / scale, (y * sh as f64 - oy) / scale);
+                if x == 0.5 && y == 0.5 {
+                    assert!((stage.0 - 1920.0).abs() < 1e-5 && (stage.1 - 1080.0).abs() < 1e-5);
+                }
+                let pick = (stage.0 * scale + ox, stage.1 * scale + oy);
+                assert!((pick.0 / sw as f64 * w as f64 - x * w as f64).abs() < 0.5);
+                assert!((pick.1 / sh as f64 * h as f64 - y * h as f64).abs() < 0.5);
+            }
+        }
     }
 
     #[test]
