@@ -369,7 +369,22 @@ impl KeyCapLayout {
 }
 
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    shared_labels(BOUND_KEYS.get().map(Vec::as_slice), controls)
+}
+
+// A phone opened in the world can request the same icon as a scripted QTE.
+// Show both usable keys for the classic bindings without guessing which UI is up.
+fn shared_labels(bound: Option<&[(PadControl, Vec<u8>)]>, controls: &[PadControl]) -> Option<Vec<&'static str>> {
+    let first = labels_for(bound, controls)?;
+    let nav = match (controls, first.as_slice()) {
+        ([PadControl::A], ["Space"]) => VK_RETURN,
+        ([PadControl::B], ["Ctrl"]) => VK_BACK,
+        _ => return Some(first),
+    };
+    if bound?.iter().any(|(control, keys)| *control == controls[0] && keys.contains(&nav)) {
+        return Some(vec![first[0], "/", key_label(nav)?]);
+    }
+    Some(first)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
@@ -454,7 +469,14 @@ fn cap() -> Contour {
 /// The labels of `keys` placed in the cell, from `glyphs`: in one row, or
 /// in two rows of two keys for four. `None` when a character has no glyph.
 fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
-    let rows: Vec<String> = if keys.len() == 4 {
+    let rows: Vec<String> = if let [primary, "/", alternate] = keys {
+        // Preserve the gameplay cap on fonts which lack a navigation symbol.
+        if alternate.chars().all(|ch| glyphs.contains_key(&ch)) && glyphs.contains_key(&'/') {
+            vec![primary.to_string(), format!("/{alternate}")]
+        } else {
+            vec![primary.to_string()]
+        }
+    } else if keys.len() == 4 {
         keys.chunks(2).map(<[&str]>::concat).collect()
     } else {
         vec![keys.concat()]
@@ -1610,6 +1632,27 @@ mod tests {
         assert_eq!(key_label(b'Q'), Some("Q"));
         assert_eq!(key_label(0x70), Some("F1"));
         assert_eq!(key_label(0xFF), None);
+    }
+
+    #[test]
+    fn shared_navigation_caps_keep_real_qte_keys_and_skip_unbound_aliases() {
+        let bound = [(PadControl::A, vec![0x20, VK_RETURN]), (PadControl::B, vec![0x11, VK_BACK]),
+            (PadControl::X, vec![b'B'])];
+        let labels = |c: &[PadControl]| super::shared_labels(Some(&bound), c);
+        assert_eq!(labels(&[PadControl::A]).unwrap(), ["Space", "/", "\u{21B5}"]);
+        assert_eq!(labels(&[PadControl::B]).unwrap(), ["Ctrl", "/", "\u{232B}"]);
+        assert_eq!(labels(&[PadControl::X]).unwrap(), ["B"]);
+        let rebound = [(PadControl::A, vec![0x20])];
+        assert_eq!(super::shared_labels(Some(&rebound), &[PadControl::A]).unwrap(), ["Space"]);
+        let own = icon_movie(&known_icons());
+        let both = super::draw_key_caps(&own, &square, &labels).unwrap();
+        let primary = super::draw_key_caps(&own, &square, &|c| super::labels_for(Some(&bound), c)).unwrap();
+        let movie = larp_formats::gfx::Movie::parse(&both).unwrap();
+        let single = larp_formats::gfx::Movie::parse(&primary).unwrap();
+        for id in [3001, 3101] {
+            assert_ne!(movie.shape_look(id), single.shape_look(id));
+        }
+        assert_eq!(movie.shape_look(3201), single.shape_look(3201));
     }
 
     #[test]
