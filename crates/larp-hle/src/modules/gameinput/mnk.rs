@@ -576,6 +576,7 @@ struct Bindings {
     /// Buttons needing filtered keys when no driving action claims them.
     land_literals: Vec<u8>,
     boat_literals: Vec<u8>,
+    menu_caps: larp_game::prompts::KeyCapLayout,
     horn: u8,
     /// Aircraft yaw left / right keys (`Seat::AircraftPilot` -> `X` / `B`; default Q / E).
     aircraft_yaw_left: u8,
@@ -925,11 +926,12 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         vehicle: VehicleSettings::default(),
         native_actions: NativeActionSettings::default(),
         prompts: PromptMode::default(),
-        auto_pad_layout: true,
+        auto_pad_layout: !legacy_literal_bindings(),
         focus: vec![0x14],
         handbrake: 0x20,
         land_literals: Vec::new(),
         boat_literals: Vec::new(),
+        menu_caps: Default::default(),
         horn: b'N',
         aircraft_yaw_left: b'Q',
         aircraft_yaw_right: b'E',
@@ -1151,6 +1153,13 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
             b.land_literals.push(source);
         }
     }
+    // Reuse the literal cap sprites only if they actually show the menu key.
+    // On a custom binding with a different sprite, keep the normal bound cap.
+    let navigation: Vec<u8> = [(A, 6, 0x0D), (B, 5, 0x08)]
+        .into_iter()
+        .filter_map(|(bit, source, key)| (literal_keys(&b, bit).next() == Some(key)).then_some(source))
+        .collect();
+    b.menu_caps = larp_game::prompts::KeyCapLayout::driving_with_literals(|_| None, &navigation);
     Ok((b, has_actions))
 }
 
@@ -2004,6 +2013,17 @@ const PAD_SOURCES: [u32; 16] = [
     RIGHT_SHOULDER, RT, RIGHT_STICK, VIEW, MENU,
 ];
 
+// Compatibility with installations that predate the AutoPadLayout setting.
+// An explicit value in bindings.ini takes precedence.
+fn legacy_literal_bindings() -> bool {
+    static SELECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SELECTED.get_or_init(|| {
+        std::env::current_exe().ok().and_then(|p| {
+            p.parent().map(|d| d.join("literal-foot-buttons.flag").is_file())
+        }).unwrap_or(false)
+    })
+}
+
 #[derive(Clone, Copy, Default)]
 struct GameplayControls {
     layout: PadLayout,
@@ -2455,8 +2475,10 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     m.triggers.step(now, mode, [aiming, b.axes[1].iter().copied().any(&held)], mode.trim(b, held));
     let on_foot = foot_gameplay && !any_cinematic && !minigame_override && !analog;
     let mut gameplay_controls = GameplayControls::default();
-    // Menus, quick navigation, F5 and physical pads retain their own icons.
-    let caps = if on_foot {
+    // Classic bindings use their navigation caps in menus.
+    let caps = if ui != UiMode::None && !b.auto_pad_layout {
+        b.menu_caps
+    } else if on_foot {
         let (layout, caps) = on_foot_layout(b, crate::native_actions::pad_layout(Seat::None));
         gameplay_controls.layout = layout;
         gameplay_controls.shoulder_bound = crate::native_actions::shoulder_bound();
@@ -3757,6 +3779,60 @@ mod tests {
                 assert_eq!(caps.foot_label(6), Some(7));
             } else {
                 assert_eq!(caps, larp_game::prompts::KeyCapLayout::default());
+            }
+        }
+    }
+
+    #[test]
+    fn classic_navigation_and_first_qte_after_leaving_ui() {
+        let b = parse("A = Space, Enter\nB = Ctrl, Backspace\nX = B\nLS = Shift\nHandbrake = Space\nSprint = none\n").unwrap();
+        use larp_core::pad::PadControl as C;
+        let caps = driving_keys_of(&b);
+        for (source, cap, key) in [(6, larp_game::prompts::LITERAL_A_SLOT, 13), (5, C::B, 8)] {
+            assert_eq!(b.menu_caps.driving_label(source), Some(source));
+            assert_eq!(caps.iter().find(|(c, _)| *c == cap).unwrap().1.first(), Some(&key));
+        }
+        let sample = |key: u8, ui, seat| {
+            let keys = [ks(key)];
+            eval_pad(&b, |vk| key != 0 && key_held(&keys, vk), &keys, seat, false, false, ui,
+                PadState::default(), 0, [0.0; 2], GameplayControls::default()).buttons
+        };
+        for (ui, seat) in [(UiMode::Menu, Seat::None), (UiMode::Map, Seat::None),
+                           (UiMode::None, Seat::None), (UiMode::None, Seat::Driver),
+                           (UiMode::None, Seat::BoatDriver), (UiMode::None, Seat::AircraftPilot)] {
+            assert_eq!(sample(13, ui, seat), A);
+            assert_eq!(sample(0, ui, seat), 0);
+            assert_eq!(sample(8, ui, seat), B);
+            assert_eq!(sample(0xa0, ui, seat) & (A | B), 0);
+            assert_eq!(sample(b'B', ui, seat) & (A | B), 0);
+        }
+        for key in [0x20, b'B', 0xa2, 0xa0] {
+            let expected = match key { 0x20 => A, b'B' => X, 0xa2 => B, _ => LEFT_STICK };
+            assert_eq!(sample(0, UiMode::Menu, Seat::None), 0);
+            assert_eq!(sample(key, UiMode::None, Seat::None), expected);
+            assert_eq!(sample(0, UiMode::None, Seat::None), 0);
+            assert_eq!(sample(key, UiMode::None, Seat::None), expected);
+        }
+    }
+
+    #[test]
+    fn literal_qte_keys_match_their_caps_when_crouch_and_reload_share_a_source() {
+        let b = parse("AutoPadLayout = 0\nA = Space, Enter\nB = Ctrl, Backspace\nX = B\nLS = Shift\n").unwrap();
+        let changed = PadLayout::with_routes(&[(6, 10), (7, 6), (10, 5)]);
+        let (layout, _) = on_foot_layout(&b, changed);
+        assert_eq!(layout, PadLayout::default());
+        use larp_core::pad::PadControl;
+        let labels = bound_keys_of(&b);
+        for (vk, bit, control) in [(0x20, A, PadControl::A), (b'B', X, PadControl::X),
+                                   (0xa2, B, PadControl::B), (0xa0, LEFT_STICK, PadControl::LeftStick)] {
+            // Keyboard labels store generic modifiers, while Windows delivers left/right variants.
+            let label = match vk { 0xa2 => 0x11, 0xa0 => 0x10, _ => vk };
+            assert_eq!(labels.iter().find(|(c, _)| *c == control).unwrap().1[0], label);
+            for held_keys in [vec![ks(vk)], vec![], vec![ks(vk)]] {
+                let pad = eval_pad(&b, |key| key_held(&held_keys, key), &held_keys, Seat::None,
+                    false, false, UiMode::None, PadState::default(), 0, [0.0; 2],
+                    GameplayControls { layout, ..Default::default() });
+                assert_eq!(pad.buttons, if held_keys.is_empty() { 0 } else { bit });
             }
         }
     }
