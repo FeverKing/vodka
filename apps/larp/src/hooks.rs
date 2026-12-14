@@ -457,9 +457,6 @@ fn backbuffer_budget(
         if enlarged && ready {
             larp_hle::dlss::render_pools_ready(w, h);
         }
-        ui.filter(|&size| ready
-            && larp_hle::console::current() == larp_hle::console::Console::SeriesS
-            && larp_ultrawide::enable_map_plane(size))
     });
 }
 
